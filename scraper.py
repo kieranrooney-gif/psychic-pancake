@@ -2,6 +2,7 @@ import os
 import io
 import time
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
 import requests
 from bs4 import BeautifulSoup
@@ -15,13 +16,13 @@ from tenacity import (
     retry_if_exception_type,
 )
 
-# --- Configuration (Adjust these if needed) ---
+# --- Configuration ---
 URL = "https://www.gazette.vic.gov.au/gazette_bin/gazette_archives.cfm?bct=home|recentgazettes|gazettearchives"
 BASE_URL = "https://www.gazette.vic.gov.au"
 LOG_FILE = "seen_links.txt"
-LOOKBACK_DAYS = 7  # How many days back to check for missed Gazettes
+LOOKBACK_DAYS = 7
 
-# Browser-like headers so the website doesn't ignore our script
+# Browser-like headers
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -32,21 +33,35 @@ HEADERS = {
     "Accept-Language": "en-AU,en;q=0.9",
 }
 
-# Initialize the Gemini AI client using your GitHub Secret
 client = genai.Client(api_key=os.getenv("GEMINI_API_KEY"))
 
 
-@retry(
-    stop=stop_after_attempt(3),
-    wait=wait_exponential(multiplier=2, min=5, max=20),
-    retry=retry_if_exception_type(requests.exceptions.RequestException),
-    reraise=True,
-)
-def fetch_url(target_url, timeout=20):
-    """Fetches a web page or PDF with browser headers, a timeout, and auto-retries."""
-    response = requests.get(target_url, headers=HEADERS, timeout=timeout)
-    response.raise_for_status()
-    return response
+def fetch_with_fallback(target_url, timeout=15, is_pdf=False):
+    """
+    1. Tries to fetch the URL directly.
+    2. If GitHub's IP is blocked/times out, falls back to a public proxy relay
+       (only for the public Gazette URL — never sends your API keys).
+    """
+    # Attempt 1: Direct connection
+    try:
+        res = requests.get(target_url, headers=HEADERS, timeout=timeout)
+        res.raise_for_status()
+        return res.content
+    except requests.exceptions.RequestException as e:
+        print(f"Direct connection failed ({e}). Trying public relay fallback...")
+
+    # Attempt 2: Fallback via api.allorigins.win (returns raw content)
+    # Note: Best for HTML pages and small PDFs
+    relay_url = f"https://api.allorigins.win/raw?url={quote(target_url, safe='')}"
+    try:
+        res = requests.get(relay_url, headers=HEADERS, timeout=timeout + 10)
+        res.raise_for_status()
+        if not is_pdf and "<html" not in res.text.lower() and "<a " not in res.text.lower():
+            raise ValueError("Relay did not return valid HTML.")
+        print("Success via relay fallback!")
+        return res.content
+    except Exception as e:
+        raise RuntimeError(f"Both direct and relay fetch failed: {e}")
 
 
 @retry(
@@ -74,7 +89,7 @@ def get_batch_summary(gazette_data_list):
 
 
 def send_master_notification(new_gazettes, batch_summary):
-    """Sends one combined update message to Telegram (handles long messages safely)."""
+    """Sends one combined update message to Telegram."""
     token = os.getenv("TELEGRAM_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
@@ -82,21 +97,17 @@ def send_master_notification(new_gazettes, batch_summary):
         print("Missing Telegram credentials. Skipping notification.")
         return
 
-    # Build the message header
     message = f"🔔 *GAZETTE UPDATE: {datetime.now().strftime('%d %b %Y')}*\n"
     message += f"Found {len(new_gazettes)} new items.\n\n"
 
-    # Add the AI summary section if any Special Gazettes were found
     if batch_summary:
         message += f"🤖 *AI Summary of Specials:*\n{batch_summary}\n\n"
 
-    # Add direct clickable links for every new Gazette
     message += "🔗 *Direct Links:*\n"
     for g in new_gazettes:
         emoji = "🚨" if "Special" in g["name"] else "📅"
         message += f"{emoji} [{g['name']}]({g['url']})\n"
 
-    # Telegram limits messages to 4096 characters, so split if needed
     telegram_url = f"https://api.telegram.org/bot{token}/sendMessage"
     for i in range(0, len(message), 4000):
         requests.post(
@@ -111,31 +122,33 @@ def send_master_notification(new_gazettes, batch_summary):
 
 
 def check_for_updates():
-    """Main function: checks archive, downloads Specials, summarizes, and notifies."""
-    # 1. Fetch the Gazette archive page safely
+    """Main function: checks archive (with fallback), downloads Specials, summarizes, notifies."""
+    # 1. Fetch the Gazette archive page
     try:
         print(f"Checking Gazette archive: {URL}")
-        response = fetch_url(URL, timeout=20)
-    except requests.exceptions.RequestException as e:
-        print(f"⚠️ Gazette website did not respond after 3 attempts: {e}")
+        html_bytes = fetch_with_fallback(URL, timeout=15, is_pdf=False)
+        html_text = html_bytes.decode("utf-8", errors="ignore")
+    except Exception as e:
+        print(f"⚠️ Could not reach Gazette website: {e}")
         print("Exiting cleanly — will try again on the next scheduled run.")
         return
 
-    soup = BeautifulSoup(response.text, "html.parser")
+    soup = BeautifulSoup(html_text, "html.parser")
     all_links = soup.find_all("a", href=lambda x: x and x.endswith(".pdf"))
 
-    # 2. Load the list of already-seen links from memory
+    # 2. Load history
     seen_links = []
     if os.path.exists(LOG_FILE):
         with open(LOG_FILE, "r") as f:
             seen_links = f.read().splitlines()
 
-    # 3. Filter for new Gazettes published within the last LOOKBACK_DAYS
+    # 3. Filter for new Gazettes within LOOKBACK_DAYS
     new_gazettes = []
     cutoff_date = datetime.now() - timedelta(days=LOOKBACK_DAYS)
 
     for link_tag in reversed(all_links):
-        full_url = BASE_URL + link_tag["href"]
+        href = link_tag["href"]
+        full_url = href if href.startswith("http") else BASE_URL + href
         name = link_tag.text.strip()
         try:
             date_str = name.split("Dated ")[1]
@@ -155,16 +168,16 @@ def check_for_updates():
         if "Special" in g["name"]:
             try:
                 print(f"Downloading Special Gazette: {g['name']}")
-                pdf_res = fetch_url(g["url"], timeout=25)
-                reader = PdfReader(io.BytesIO(pdf_res.content))
+                pdf_bytes = fetch_with_fallback(g["url"], timeout=20, is_pdf=True)
+                reader = PdfReader(io.BytesIO(pdf_bytes))
                 g["text_content"] = reader.pages[0].extract_text()[:2000]
                 batch_queue.append(g)
-                time.sleep(1)  # Gentle pause between downloads
+                time.sleep(1)
             except Exception as e:
                 print(f"Could not read PDF for {g['name']}: {e}")
                 g["text_content"] = "Could not read PDF."
 
-    # 5. Request one batched AI summary for all Specials
+    # 5. Request batched AI summary
     batch_summary = ""
     if batch_queue:
         try:
@@ -174,10 +187,10 @@ def check_for_updates():
             print(f"AI Summary error: {e}")
             batch_summary = "AI Summary hit quota limit. Please use the links below."
 
-    # 6. Send the single master notification to Telegram
+    # 6. Send Telegram notification
     send_master_notification(new_gazettes, batch_summary)
 
-    # 7. Save updated history so we don't repeat these next time
+    # 7. Save updated history
     with open(LOG_FILE, "w") as f:
         current_seen = seen_links + [g["url"] for g in new_gazettes]
         f.write("\n".join(current_seen[-50:]))
